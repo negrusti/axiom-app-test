@@ -6,19 +6,13 @@ import android.os.Looper;
 import android.view.View;
 import android.widget.TextView;
 
-import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 
 import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity {
+    private static final String DEGREE_SUFFIX = "\u00B0";
     private static final String CAN_INTERFACE = "can0";
-    private static final int CAN_ID = 0x100;
-    private static final int PAYLOAD_OFFSET = 0;
-    private static final int DECODE_MODE = HeadingNative.DECODE_MODE_FLOAT32;
-    private static final boolean LITTLE_ENDIAN = true;
-    private static final float HEADING_SCALE = 1.0f;
-    private static final float HEADING_OFFSET = 0.0f;
     private static final long UI_REFRESH_MS = 100L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -45,15 +39,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStart() {
         super.onStart();
-        HeadingNative.startReader(
-                CAN_INTERFACE,
-                CAN_ID,
-                PAYLOAD_OFFSET,
-                DECODE_MODE,
-                LITTLE_ENDIAN,
-                HEADING_SCALE,
-                HEADING_OFFSET
-        );
+        HeadingNative.startReader(CAN_INTERFACE);
         handler.post(refreshTask);
     }
 
@@ -67,9 +53,9 @@ public class MainActivity extends AppCompatActivity {
     private void renderState() {
         if (HeadingNative.hasHeading()) {
             float heading = normalizeHeading(HeadingNative.getLatestHeading());
-            headingValue.setText(String.format(Locale.US, "%05.1f°", heading));
+            headingValue.setText(String.format(Locale.US, "%05.1f%s", heading, DEGREE_SUFFIX));
         } else {
-            headingValue.setText("---.-°");
+            headingValue.setText("---.-" + DEGREE_SUFFIX);
         }
         statusText.setText(HeadingNative.getStatusMessage());
     }

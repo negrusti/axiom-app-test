@@ -15,21 +15,20 @@ Android does not provide a Java SocketCAN API, so the app reads CAN frames throu
 The default app configuration is in [`MainActivity.java`](/C:/Gregor/Projects/Axiom%20Test%20App/app/src/main/java/com/axiom/headingdisplay/MainActivity.java):
 
 - interface: `can0`
-- CAN ID filter: `0x100`
-- payload offset: `0`
-- decode mode: `float32`
-- byte order: little-endian
-- scale: `1.0`
-- offset: `0.0`
+- PGN: `127250` (`Vessel Heading`)
+- frame type: 29-bit NMEA 2000 extended CAN frame
 
-If your heading sensor uses another CAN ID or format, adjust those constants before building.
+The native reader now expects NMEA 2000 `PGN 127250` and decodes heading from bytes `1-2` of the payload as an unsigned little-endian value in units of `0.0001` radians, then converts it to degrees for display.
 
-Supported decode modes:
+The relevant payload format is:
 
-- `HeadingNative.DECODE_MODE_FLOAT32`
-- `HeadingNative.DECODE_MODE_U16`
+- byte `0`: SID
+- bytes `1-2`: heading
+- bytes `3-4`: deviation
+- bytes `5-6`: variation
+- byte `7`: reference bits
 
-For `DECODE_MODE_U16`, the app applies `heading = raw * scale + offset`.
+If your source does not publish `PGN 127250`, the reader logic will need to be adjusted.
 
 ## CI
 

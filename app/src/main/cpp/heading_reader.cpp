@@ -3,6 +3,7 @@
 #include <linux/can.h>
 #include <linux/can/raw.h>
 #include <net/if.h>
+#include <sstream>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,6 +19,10 @@
 
 namespace {
 constexpr char kLogTag[] = "HeadingReader";
+constexpr uint32_t kNmea2000HeadingPgn = 127250U;
+constexpr uint32_t kNmea2000PgnMask = 0x1FFFFU;
+constexpr float kHeadingRadiansScale = 0.0001f;
+constexpr float kRadiansToDegrees = 57.2957795f;
 
 std::atomic<bool> g_running(false);
 std::atomic<bool> g_hasHeading(false);
@@ -27,9 +32,23 @@ std::thread g_readerThread;
 std::mutex g_statusMutex;
 std::string g_statusMessage = "Idle";
 
+std::string errnoMessage(const char* operation, int errorCode) {
+    std::ostringstream out;
+    out << operation << " failed: errno=" << errorCode << " (" << strerror(errorCode) << ")";
+    if (errorCode == EACCES || errorCode == EPERM) {
+        out << " - permission denied; app may need elevated privileges or SELinux policy changes";
+    } else if (errorCode == ENODEV) {
+        out << " - interface not present";
+    } else if (errorCode == EAFNOSUPPORT || errorCode == EPROTONOSUPPORT) {
+        out << " - kernel may not expose SocketCAN";
+    }
+    return out.str();
+}
+
 void setStatus(const std::string& status) {
     std::lock_guard<std::mutex> lock(g_statusMutex);
     g_statusMessage = status;
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", status.c_str());
 }
 
 std::string getStatus() {
@@ -44,39 +63,26 @@ uint16_t readU16(const uint8_t* data, bool littleEndian) {
     return static_cast<uint16_t>((data[0] << 8) | data[1]);
 }
 
-uint32_t readU32(const uint8_t* data, bool littleEndian) {
-    if (littleEndian) {
-        return static_cast<uint32_t>(data[0])
-               | (static_cast<uint32_t>(data[1]) << 8)
-               | (static_cast<uint32_t>(data[2]) << 16)
-               | (static_cast<uint32_t>(data[3]) << 24);
-    }
-    return (static_cast<uint32_t>(data[0]) << 24)
-           | (static_cast<uint32_t>(data[1]) << 16)
-           | (static_cast<uint32_t>(data[2]) << 8)
-           | static_cast<uint32_t>(data[3]);
+uint32_t extractPgn(canid_t canId) {
+    return static_cast<uint32_t>((canId >> 8) & kNmea2000PgnMask);
 }
 
-float readFloat32(const uint8_t* data, bool littleEndian) {
-    uint32_t raw = readU32(data, littleEndian);
-    float value = 0.0f;
-    std::memcpy(&value, &raw, sizeof(value));
-    return value;
-}
-
-void readerLoop(std::string interfaceName,
-                canid_t filterCanId,
-                int payloadOffset,
-                int decodeMode,
-                bool littleEndian,
-                float scale,
-                float additiveOffset) {
+void readerLoop(std::string interfaceName) {
     setStatus("Opening " + interfaceName + "...");
+    __android_log_print(
+            ANDROID_LOG_INFO,
+            kLogTag,
+            "Config iface=%s pgn=%u uid=%d gid=%d",
+            interfaceName.c_str(),
+            kNmea2000HeadingPgn,
+            getuid(),
+            getgid());
 
     int socketFd = socket(PF_CAN, SOCK_RAW, CAN_RAW);
     if (socketFd < 0) {
-        setStatus("Socket open failed");
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "socket() failed: %s", strerror(errno));
+        int errorCode = errno;
+        setStatus(errnoMessage("socket(PF_CAN)", errorCode));
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "socket() failed: %s", strerror(errorCode));
         g_running.store(false);
         return;
     }
@@ -85,8 +91,9 @@ void readerLoop(std::string interfaceName,
     ifreq ifr{};
     std::snprintf(ifr.ifr_name, IFNAMSIZ, "%s", interfaceName.c_str());
     if (ioctl(socketFd, SIOCGIFINDEX, &ifr) < 0) {
-        setStatus("CAN interface missing");
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "ioctl(SIOCGIFINDEX) failed: %s", strerror(errno));
+        int errorCode = errno;
+        setStatus(errnoMessage("ioctl(SIOCGIFINDEX)", errorCode));
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "ioctl(SIOCGIFINDEX) failed: %s", strerror(errorCode));
         close(socketFd);
         g_socketFd.store(-1);
         g_running.store(false);
@@ -94,11 +101,12 @@ void readerLoop(std::string interfaceName,
     }
 
     can_filter filter{};
-    filter.can_id = filterCanId;
-    filter.can_mask = CAN_SFF_MASK;
+    filter.can_id = CAN_EFF_FLAG | (kNmea2000HeadingPgn << 8);
+    filter.can_mask = CAN_EFF_FLAG | (kNmea2000PgnMask << 8);
     if (setsockopt(socketFd, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof(filter)) < 0) {
-        setStatus("CAN filter setup failed");
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "setsockopt() failed: %s", strerror(errno));
+        int errorCode = errno;
+        setStatus(errnoMessage("setsockopt(CAN_RAW_FILTER)", errorCode));
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "setsockopt() failed: %s", strerror(errorCode));
         close(socketFd);
         g_socketFd.store(-1);
         g_running.store(false);
@@ -109,17 +117,18 @@ void readerLoop(std::string interfaceName,
     address.can_family = AF_CAN;
     address.can_ifindex = ifr.ifr_ifindex;
     if (bind(socketFd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
-        setStatus("CAN bind failed");
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "bind() failed: %s", strerror(errno));
+        int errorCode = errno;
+        setStatus(errnoMessage("bind(AF_CAN)", errorCode));
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "bind() failed: %s", strerror(errorCode));
         close(socketFd);
         g_socketFd.store(-1);
         g_running.store(false);
         return;
     }
 
-    char canIdText[16];
-    std::snprintf(canIdText, sizeof(canIdText), "0x%03X", static_cast<unsigned int>(filterCanId));
-    setStatus(std::string("Waiting for CAN ") + canIdText + "...");
+    char pgnText[24];
+    std::snprintf(pgnText, sizeof(pgnText), "PGN %u", kNmea2000HeadingPgn);
+    setStatus(std::string("Waiting for ") + pgnText + "...");
 
     while (g_running.load()) {
         can_frame frame{};
@@ -131,43 +140,33 @@ void readerLoop(std::string interfaceName,
             if (errno == EINTR) {
                 continue;
             }
-            setStatus("CAN read failed");
-            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "read() failed: %s", strerror(errno));
+            int errorCode = errno;
+            setStatus(errnoMessage("read(can_frame)", errorCode));
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "read() failed: %s", strerror(errorCode));
             break;
         }
         if (bytesRead < static_cast<ssize_t>(sizeof(can_frame))) {
             continue;
         }
-        if ((frame.can_id & CAN_EFF_FLAG) != 0) {
+        if ((frame.can_id & CAN_EFF_FLAG) == 0) {
             continue;
         }
-        if ((frame.can_id & CAN_SFF_MASK) != filterCanId) {
+        if (extractPgn(frame.can_id) != kNmea2000HeadingPgn) {
             continue;
         }
-        if (payloadOffset < 0 || payloadOffset >= frame.can_dlc) {
-            setStatus("Payload offset out of range");
+        if (frame.can_dlc < 3) {
+            setStatus("PGN 127250 frame too short");
             continue;
         }
-
-        float heading = 0.0f;
-        if (decodeMode == 0) {
-            if (payloadOffset + 4 > frame.can_dlc) {
-                setStatus("Need 4 bytes for float32");
-                continue;
-            }
-            heading = readFloat32(frame.data + payloadOffset, littleEndian);
-        } else {
-            if (payloadOffset + 2 > frame.can_dlc) {
-                setStatus("Need 2 bytes for u16");
-                continue;
-            }
-            heading = static_cast<float>(readU16(frame.data + payloadOffset, littleEndian));
+        uint16_t rawHeading = readU16(frame.data + 1, true);
+        if (rawHeading == 0xFFFFU) {
+            setStatus("PGN 127250 heading unavailable");
+            continue;
         }
-
-        heading = heading * scale + additiveOffset;
+        float heading = static_cast<float>(rawHeading) * kHeadingRadiansScale * kRadiansToDegrees;
         g_latestHeading.store(heading);
         g_hasHeading.store(true);
-        setStatus("Receiving from " + interfaceName);
+        setStatus("Receiving PGN 127250 on " + interfaceName);
     }
 
     int ownedSocket = g_socketFd.exchange(-1);
@@ -181,13 +180,7 @@ void readerLoop(std::string interfaceName,
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_axiom_headingdisplay_HeadingNative_startReader(JNIEnv* env,
                                                         jclass,
-                                                        jstring interfaceName,
-                                                        jint canId,
-                                                        jint payloadOffset,
-                                                        jint decodeMode,
-                                                        jboolean littleEndian,
-                                                        jfloat scale,
-                                                        jfloat additiveOffset) {
+                                                        jstring interfaceName) {
     const char* interfaceChars = env->GetStringUTFChars(interfaceName, nullptr);
     std::string interfaceStr = interfaceChars != nullptr ? interfaceChars : "can0";
     if (interfaceChars != nullptr) {
@@ -204,13 +197,7 @@ Java_com_axiom_headingdisplay_HeadingNative_startReader(JNIEnv* env,
 
     g_readerThread = std::thread(
             readerLoop,
-            interfaceStr,
-            static_cast<canid_t>(canId),
-            static_cast<int>(payloadOffset),
-            static_cast<int>(decodeMode),
-            littleEndian == JNI_TRUE,
-            static_cast<float>(scale),
-            static_cast<float>(additiveOffset));
+            interfaceStr);
 
     return JNI_TRUE;
 }
