@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Axiom Heading Display</string>
+    <string name="heading_label">Heading</string>
+    <string name="status_connecting">Waiting for SocketCAN...</string>
+</resources>
